@@ -85,14 +85,14 @@ chmod 1777 "$ROOTFS/tmp" 2>/dev/null
 is_mounted "$ROOTFS/proc" || mount -t proc proc "$ROOTFS/proc"
 is_mounted "$ROOTFS/sys" || mount -t sysfs sys "$ROOTFS/sys"
 
-# Use rbind for /dev so active host /dev/pts PTYs remain visible (fixes ttyname error)
-if ! is_mounted "$ROOTFS/dev"; then
-    mount --rbind /dev "$ROOTFS/dev"
-    mount --make-rslave "$ROOTFS/dev" 2>/dev/null || true
-fi
+# Use non-recursive bind for /dev so host /dev/pts is never shared or unmounted
+is_mounted "$ROOTFS/dev" || mount -o bind /dev "$ROOTFS/dev"
 
 mkdir -p "$ROOTFS/dev/pts" "$ROOTFS/dev/shm"
-is_mounted "$ROOTFS/dev/pts" || mount -t devpts devpts "$ROOTFS/dev/pts" -o gid=5,mode=620
+if ! is_mounted "$ROOTFS/dev/pts"; then
+    mount -t devpts devpts "$ROOTFS/dev/pts" -o newinstance,gid=5,mode=620,ptmxmode=0666 2>/dev/null || \
+    mount -t devpts devpts "$ROOTFS/dev/pts" -o gid=5,mode=620
+fi
 is_mounted "$ROOTFS/dev/shm" || mount -t tmpfs -o rw,nosuid,nodev,mode=1777 tmpfs "$ROOTFS/dev/shm"
 
 # Bind DRM/KMS and input devices if available
@@ -181,7 +181,7 @@ mkdir -p "$BIN_DIR"
 
 echo "[*] Checking and unmounting active mounts under ${ROOTFS}..."
 for m in $(cut -d' ' -f2 /proc/mounts | grep -E "^${ROOTFS}(/|$)" | sort -r); do
-    umount -lf "$m" 2>/dev/null || true
+    umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
 done
 
 if cut -d' ' -f2 /proc/mounts | grep -Eq "^${ROOTFS}(/|$)"; then
@@ -369,7 +369,6 @@ def fetch_rootfs_on_host(distro: str, release: str, arch: str, variant: str, des
     latest_display = latest_href.replace("%3A", ":").replace("%3a", ":")
     build_url = f"{base_url}/{latest_href}"
 
-    # Verify rootfs.tar.xz exists inside the build directory
     try:
         b_req = urllib.request.Request(f"{build_url}/", headers={"User-Agent": "android_chroot/1.0"})
         with urllib.request.urlopen(b_req, timeout=20, context=get_ssl_context()) as b_resp:
