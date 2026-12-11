@@ -118,10 +118,15 @@ if [ -d "$ROOTFS/etc/apt" ]; then
     printf 'Acquire::ForceIPv4 "true";\n' > "$ROOTFS/etc/apt/apt.conf.d/99force-ipv4"
 fi
 
-# Disable pacman Landlock/alpm user sandbox on Arch-based rootfs
+# Disable pacman Landlock/alpm user sandbox and initialize keyring on Arch-based rootfs
 if [ -f "$ROOTFS/etc/pacman.conf" ]; then
     if ! grep -q "^DisableSandbox" "$ROOTFS/etc/pacman.conf"; then
         sed -i '/^\[options\]/a DisableSandbox' "$ROOTFS/etc/pacman.conf"
+    fi
+    if [ ! -d "$ROOTFS/etc/pacman.d/gnupg" ]; then
+        echo "[*] Initializing Arch Linux pacman keyring (first boot)..."
+        chroot "$ROOTFS" /usr/bin/env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin /bin/sh -c \
+            "pacman-key --init && (pacman-key --populate archlinuxarm || pacman-key --populate archlinux)"
     fi
 fi
 
@@ -214,15 +219,6 @@ for dir in /data/adb/ksu /data/adb/ap; do
 done
 """
 
-PRESET_DISTROS = [
-    ("debian", "trixie"),
-    ("debian", "bookworm"),
-    ("ubuntu", "noble"),
-    ("archlinux", "current"),
-    ("alpine", "edge"),
-    ("fedora", "41"),
-]
-
 
 def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
     try:
@@ -244,33 +240,96 @@ def get_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def prompt_distro_and_release(distro_arg: str | None, release_arg: str | None) -> tuple[str, str]:
+def fetch_available_images() -> list[dict]:
+    url = "https://images.linuxcontainers.org/"
+    req = urllib.request.Request(url, headers={"User-Agent": "android_chroot/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20, context=get_ssl_context()) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except urllib.error.URLError as e:
+        print(f"[-] Host Error: Failed to fetch image index ({e})")
+        return []
+
+    rows = re.findall(
+        r"<tr><td>([^<]+)</td><td>([^<]+)</td><td>([^<]+)</td><td>([^<]+)</td>"
+        r'<td><a href="([^"]+)">[^<]+</a></td><td>(YES|NO)</td>',
+        html,
+    )
+    images = []
+    for distro, release, arch, variant, href, lxc_priv in rows:
+        if lxc_priv == "YES":
+            images.append(
+                {
+                    "distro": distro.strip(),
+                    "release": release.strip(),
+                    "arch": arch.strip(),
+                    "variant": variant.strip(),
+                    "href": href.strip(),
+                }
+            )
+    return images
+
+
+def prompt_distro_and_release(
+    distro_arg: str | None,
+    release_arg: str | None,
+    variant_arg: str | None,
+    target_arches: set[str],
+) -> tuple[str, str, str]:
     if distro_arg and release_arg:
-        return distro_arg.strip().lower(), release_arg.strip().lower()
+        return (
+            distro_arg.strip().lower(),
+            release_arg.strip(),
+            (variant_arg or "default").strip().lower(),
+        )
+
+    print("[*] Fetching live compatible images from linuxcontainers.org...")
+    images = fetch_available_images()
+    filtered = [
+        img
+        for img in images
+        if img["arch"] in target_arches and img["variant"] in ("default", "openrc", "systemd", "musl")
+    ]
 
     if distro_arg and not release_arg:
-        rel = input(f"Enter release/codename for '{distro_arg}' (e.g., trixie, noble, edge, current): ").strip()
-        if not rel:
-            print("[-] Error: Release cannot be empty.")
+        matches = [img for img in filtered if img["distro"].lower() == distro_arg.strip().lower()]
+        if not matches:
+            print(f"[-] No compatible builds found for '{distro_arg}' on {sorted(target_arches)}.")
             sys.exit(1)
-        return distro_arg.strip().lower(), rel.lower()
+        print(f"\nAvailable releases for '{distro_arg}':")
+        for idx, img in enumerate(matches, 1):
+            print(f"  [{idx}] {img['distro']} / {img['release']} ({img['variant']}) [{img['arch']}]")
+        choice = input("Choice: ").strip()
+        if choice.isdigit() and 1 <= int(choice) <= len(matches):
+            sel = matches[int(choice) - 1]
+            return sel["distro"], sel["release"], sel["variant"]
+        print("[-] Invalid selection. Aborting.")
+        sys.exit(1)
 
-    print("\nSelect target Linux distribution:")
-    for idx, (d, r) in enumerate(PRESET_DISTROS, 1):
-        print(f"  [{idx}] {d:<12} ({r})")
-    print("  [C] Custom (enter any linuxcontainers.org distro & release)")
+    if not filtered:
+        d = input("Distro name (e.g., debian, alpine, archlinux, fedora): ").strip().lower()
+        r = input("Release (e.g., trixie, edge, current, 45): ").strip()
+        v = input("Variant [default]: ").strip().lower() or "default"
+        return d, r, v
+
+    print(f"\nAvailable LXC images for {', '.join(sorted(target_arches))}:")
+    for idx, img in enumerate(filtered, 1):
+        print(f"  [{idx:2d}] {img['distro']:<14} | {img['release']:<12} | {img['variant']}")
+    print("  [ C] Custom manual entry")
 
     choice = input("Choice: ").strip().lower()
     if choice == "c":
-        d = input("Distro name (e.g., kali, voidlinux, gentoo, opensuse): ").strip().lower()
-        r = input("Release / variant (e.g., current, rolling, tumbleweed): ").strip().lower()
+        d = input("Distro name: ").strip().lower()
+        r = input("Release: ").strip()
+        v = input("Variant [default]: ").strip().lower() or "default"
         if not d or not r:
             print("[-] Error: Distro and release cannot be empty.")
             sys.exit(1)
-        return d, r
+        return d, r, v
 
-    if choice.isdigit() and 1 <= int(choice) <= len(PRESET_DISTROS):
-        return PRESET_DISTROS[int(choice) - 1]
+    if choice.isdigit() and 1 <= int(choice) <= len(filtered):
+        sel = filtered[int(choice) - 1]
+        return sel["distro"], sel["release"], sel["variant"]
 
     print("[-] Invalid selection. Aborting.")
     sys.exit(1)
@@ -289,8 +348,8 @@ def detect_device_arch(serial: str) -> str:
     return "arm64"
 
 
-def fetch_rootfs_on_host(distro: str, release: str, arch: str, dest_file: Path) -> bool:
-    base_url = f"https://images.linuxcontainers.org/images/{distro}/{release}/{arch}/default"
+def fetch_rootfs_on_host(distro: str, release: str, arch: str, variant: str, dest_file: Path) -> bool:
+    base_url = f"https://images.linuxcontainers.org/images/{distro}/{release}/{arch}/{variant}"
     print(f"[*] Host: Fetching build index from {base_url}/ ...")
 
     req = urllib.request.Request(f"{base_url}/", headers={"User-Agent": "android_chroot/1.0"})
@@ -303,13 +362,28 @@ def fetch_rootfs_on_host(distro: str, release: str, arch: str, dest_file: Path) 
 
     builds = sorted(set(re.findall(r'href="(\d{8}_[^"/]+)/"', html)))
     if not builds:
-        print("[-] Host Error: Could not find any valid build directory. Verify distro/release/arch.")
+        print("[-] Host Error: Could not find any valid build directory. Verify distro/release/arch/variant.")
         return False
 
     latest_href = builds[-1]
     latest_display = latest_href.replace("%3A", ":").replace("%3a", ":")
-    tar_url = f"{base_url}/{latest_href}/rootfs.tar.xz"
-    print(f"[*] Host: Downloading {distro}/{release} ({latest_display}) [{arch}] rootfs.tar.xz...")
+    build_url = f"{base_url}/{latest_href}"
+
+    # Verify rootfs.tar.xz exists inside the build directory
+    try:
+        b_req = urllib.request.Request(f"{build_url}/", headers={"User-Agent": "android_chroot/1.0"})
+        with urllib.request.urlopen(b_req, timeout=20, context=get_ssl_context()) as b_resp:
+            b_html = b_resp.read().decode("utf-8", errors="ignore")
+    except urllib.error.URLError as e:
+        print(f"[-] Host Error: Failed to inspect build directory ({e})")
+        return False
+
+    if 'href="rootfs.tar.xz"' not in b_html:
+        print(f"[-] Host Error: {distro}/{release} ({variant}) does not provide a rootfs.tar.xz archive.")
+        return False
+
+    tar_url = f"{build_url}/rootfs.tar.xz"
+    print(f"[*] Host: Downloading {distro}/{release} ({latest_display}) [{arch}/{variant}] rootfs.tar.xz...")
 
     dl_req = urllib.request.Request(tar_url, headers={"User-Agent": "android_chroot/1.0"})
     try:
@@ -452,8 +526,10 @@ def main():
     parser = argparse.ArgumentParser(description="android_chroot — Host-Fetched Linux Chroot Deployer for Android/AOSP")
     parser.add_argument("-d", "--distro", default=None, help="Target Linux distro (e.g., debian, alpine, archlinux)")
     parser.add_argument("-r", "--release", default=None, help="Target distro release (e.g., trixie, edge, current)")
+    parser.add_argument("-v", "--variant", default=None, help="Image variant (default: default; e.g., openrc, systemd, musl)")
     parser.add_argument("-a", "--arch", default="auto", help="Target architecture: auto, arm64, armhf, amd64 (default: auto)")
     parser.add_argument("-s", "--serial", default=None, help="Target specific device serial (optional)")
+    parser.add_argument("--list", action="store_true", help="List available LXC images and exit")
     parser.add_argument("--all", action="store_true", help="Deploy to all rooted devices automatically")
     parser.add_argument(
         "--export-scripts",
@@ -462,6 +538,15 @@ def main():
         help="Export standalone install.sh and android_chroot scripts to a local directory",
     )
     args = parser.parse_args()
+
+    if args.list:
+        images = fetch_available_images()
+        target_arch = None if args.arch == "auto" else args.arch
+        for img in images:
+            if target_arch and img["arch"] != target_arch:
+                continue
+            print(f"{img['distro']:<14} | {img['release']:<12} | {img['arch']:<8} | {img['variant']}")
+        sys.exit(0)
 
     if args.export_scripts:
         export_dir = Path(args.export_scripts).resolve()
@@ -523,7 +608,10 @@ def main():
             print("[-] Invalid selection. Aborting.")
             sys.exit(1)
 
-    distro, release = prompt_distro_and_release(args.distro, args.release)
+    target_arches = {t[3] for t in targets_to_install}
+    distro, release, variant = prompt_distro_and_release(
+        args.distro, args.release, args.variant, target_arches
+    )
 
     arch_groups: dict[str, list[tuple[str, str, str]]] = {}
     for serial, model, method, arch in targets_to_install:
@@ -535,7 +623,7 @@ def main():
 
         for arch, group in arch_groups.items():
             rootfs_archive = tmp_path / f"rootfs_{arch}.tar.xz"
-            if not fetch_rootfs_on_host(distro, release, arch, rootfs_archive):
+            if not fetch_rootfs_on_host(distro, release, arch, variant, rootfs_archive):
                 continue
 
             for serial, _, method in group:
