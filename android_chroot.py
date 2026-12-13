@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 LAUNCHER_SCRIPT = r"""#!/system/bin/sh
+umask 022
 SCRIPT_NAME="${0##*/}"
 BASE_DIR="/data/local/chroot"
 
@@ -71,6 +72,8 @@ is_mounted() {
 
 # Self-bind ROOTFS so statvfs()/df inside chroot resolves a valid mount point (fixes pacman CheckSpace)
 is_mounted "$ROOTFS" || mount --bind "$ROOTFS" "$ROOTFS"
+# Isolate guest submounts before binding /dev: devpts must not propagate to Android.
+mount -o private none "$ROOTFS" || exit 1
 
 mkdir -p \
     "$ROOTFS/dev" \
@@ -87,6 +90,7 @@ is_mounted "$ROOTFS/sys" || mount -t sysfs sys "$ROOTFS/sys"
 
 # Use non-recursive bind for /dev so host /dev/pts is never shared or unmounted
 is_mounted "$ROOTFS/dev" || mount -o bind /dev "$ROOTFS/dev"
+mount -o rslave none "$ROOTFS/dev" || exit 1
 
 mkdir -p "$ROOTFS/dev/pts" "$ROOTFS/dev/shm"
 if ! is_mounted "$ROOTFS/dev/pts"; then
@@ -110,6 +114,7 @@ fi
 rm -f "$ROOTFS/etc/hosts" "$ROOTFS/etc/resolv.conf"
 printf "127.0.0.1 localhost\n" > "$ROOTFS/etc/hosts"
 printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS/etc/resolv.conf"
+chmod 0644 "$ROOTFS/etc/hosts" "$ROOTFS/etc/resolv.conf"
 
 # Apply APT sandbox workarounds on Debian/Ubuntu-based rootfs
 if [ -d "$ROOTFS/etc/apt" ]; then
@@ -203,8 +208,11 @@ fi
 mkdir -p "$BIN_DIR"
 
 echo "[*] Checking and unmounting active mounts under ${ROOTFS}..."
-for m in $(cut -d' ' -f2 /proc/mounts | grep -E "^${ROOTFS}(/|$)" | sort -r); do
-    umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+for m in $(cut -d' ' -f2 /proc/mounts | grep -E "^${ROOTFS}(/|$)" | sort -ru); do
+    if ! umount "$m"; then
+        echo "[-] Error: Mount is busy at $m. Exit active sessions or reboot; no forced unmount was used."
+        exit 1
+    fi
 done
 
 if cut -d' ' -f2 /proc/mounts | grep -Eq "^${ROOTFS}(/|$)"; then
@@ -647,6 +655,7 @@ def main():
     for serial, model, method, arch in targets_to_install:
         arch_groups.setdefault(arch, []).append((serial, model, method))
 
+    failed = False
     with tempfile.TemporaryDirectory(prefix="android_chroot_") as tmpdir:
         tmp_path = Path(tmpdir)
         installer_path, launcher_path = generate_local_scripts(tmp_path)
@@ -654,19 +663,22 @@ def main():
         for arch, group in arch_groups.items():
             rootfs_archive = tmp_path / f"rootfs_{arch}.tar.xz"
             if not fetch_rootfs_on_host(distro, release, arch, variant, rootfs_archive):
+                failed = True
                 continue
 
             for serial, _, method in group:
                 print("-" * 60)
-                deploy_to_device(
+                if not deploy_to_device(
                     serial,
                     method,
                     installer_path,
                     launcher_path,
                     rootfs_archive,
                     distro,
-                )
+                ):
+                    failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
