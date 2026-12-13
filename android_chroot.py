@@ -118,9 +118,12 @@ if [ -d "$ROOTFS/etc/apt" ]; then
     printf 'Acquire::ForceIPv4 "true";\n' > "$ROOTFS/etc/apt/apt.conf.d/99force-ipv4"
 fi
 
-# Disable pacman Landlock/alpm user sandbox and initialize keyring on Arch-based rootfs
+# Disable CheckSpace & Landlock/alpm user sandbox and initialize keyring on Arch-based rootfs
 if [ -f "$ROOTFS/etc/pacman.conf" ]; then
-    if ! grep -q "^DisableSandbox" "$ROOTFS/etc/pacman.conf"; then
+    sed -i 's/^CheckSpace/#CheckSpace/' "$ROOTFS/etc/pacman.conf" 2>/dev/null || true
+    if grep -q "^#DisableSandbox" "$ROOTFS/etc/pacman.conf"; then
+        sed -i 's/^#DisableSandbox/DisableSandbox/' "$ROOTFS/etc/pacman.conf"
+    elif ! grep -q "^DisableSandbox" "$ROOTFS/etc/pacman.conf"; then
         sed -i '/^\[options\]/a DisableSandbox' "$ROOTFS/etc/pacman.conf"
     fi
     if [ ! -d "$ROOTFS/etc/pacman.d/gnupg" ]; then
@@ -133,21 +136,41 @@ fi
 TARGET_SHELL="/bin/sh"
 [ -x "$ROOTFS/bin/bash" ] && TARGET_SHELL="/bin/bash"
 
+# Forward arguments when invoked with a command; otherwise enter an interactive login shell
+if [ $# -gt 0 ]; then
+    CMD_EXEC="$*"
+    if command -v setpriv >/dev/null 2>&1; then
+        exec setpriv --reuid=0 --regid=0 --clear-groups --groups=0,3003,3004 \
+            chroot "$ROOTFS" \
+            /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
+            "$TARGET_SHELL" -c "$CMD_EXEC"
+    elif command -v busybox >/dev/null 2>&1 && busybox chpst --help >/dev/null 2>&1; then
+        exec busybox chpst -u 0:0:0,3003,3004 \
+            chroot "$ROOTFS" \
+            /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
+            "$TARGET_SHELL" -c "$CMD_EXEC"
+    else
+        exec chroot "$ROOTFS" \
+            /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
+            "$TARGET_SHELL" -c "$CMD_EXEC"
+    fi
+fi
+
 echo "[+] Entering ${DISTRO} chroot..."
 
 if command -v setpriv >/dev/null 2>&1; then
     exec setpriv --reuid=0 --regid=0 --clear-groups --groups=0,3003,3004 \
         chroot "$ROOTFS" \
-        /usr/bin/env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
+        /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
         "$TARGET_SHELL" -l
 elif command -v busybox >/dev/null 2>&1 && busybox chpst --help >/dev/null 2>&1; then
     exec busybox chpst -u 0:0:0,3003,3004 \
         chroot "$ROOTFS" \
-        /usr/bin/env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
+        /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
         "$TARGET_SHELL" -l
 else
     exec chroot "$ROOTFS" \
-        /usr/bin/env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
+        /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp HOME=/root LANG=C.UTF-8 TERM="xterm-256color" \
         "$TARGET_SHELL" -l
 fi
 """
@@ -193,10 +216,18 @@ echo "[*] Extracting ${DISTRO} rootfs to ${ROOTFS}..."
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"
 
+BUSYBOX_BIN=""
+for bb in "$(command -v busybox 2>/dev/null || true)" /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
+    if [ -n "$bb" ] && [ -x "$bb" ]; then
+        BUSYBOX_BIN="$bb"
+        break
+    fi
+done
+
 if command -v xz >/dev/null 2>&1; then
     xz -dc "$ROOTFS_TAR" | tar -xf - -C "$ROOTFS"
-elif command -v busybox >/dev/null 2>&1 && busybox xz --help >/dev/null 2>&1; then
-    busybox xz -dc "$ROOTFS_TAR" | busybox tar -xf - -C "$ROOTFS"
+elif [ -n "$BUSYBOX_BIN" ] && "$BUSYBOX_BIN" xz --help >/dev/null 2>&1; then
+    "$BUSYBOX_BIN" xz -dc "$ROOTFS_TAR" | "$BUSYBOX_BIN" tar -xf - -C "$ROOTFS"
 else
     tar -xJf "$ROOTFS_TAR" -C "$ROOTFS"
 fi
